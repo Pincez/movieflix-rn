@@ -29,6 +29,8 @@ export interface DownloadItem {
 const BASE_DIR = `${FileSystem.documentDirectory}movieflix/`;
 const VIDEO_DIR = `${BASE_DIR}videos/`;
 const META_DIR = `${BASE_DIR}meta/`;
+type BackgroundDownloaderModule = typeof import("@kesha-antonov/react-native-background-downloader");
+type BackgroundDownloadTask = import("@kesha-antonov/react-native-background-downloader").DownloadTask;
 
 async function ensureDirs() {
   const info1 = await FileSystem.getInfoAsync(BASE_DIR);
@@ -46,20 +48,17 @@ type DownloadsState = {
   items: DownloadItem[];
   loaded: boolean;
   preparing: boolean;
-  activeTransfers: number;
   setItems: (items: DownloadItem[]) => void;
   upsert: (item: DownloadItem) => void;
   remove: (id: string) => void;
   updateProgress: (id: string, progress: number, status?: DownloadItem["status"]) => void;
   setPreparing: (v: boolean) => void;
-  setActiveTransfers: (n: number) => void;
 };
 
 export const useDownloadsStore = create<DownloadsState>((set) => ({
   items: [],
   loaded: false,
   preparing: false,
-  activeTransfers: 0,
   setItems: (items) => set({ items, loaded: true }),
   upsert: (item) =>
     set((s) => {
@@ -77,31 +76,40 @@ export const useDownloadsStore = create<DownloadsState>((set) => ({
       ),
     })),
   setPreparing: (v) => set({ preparing: v }),
-  setActiveTransfers: (n) => set({ activeTransfers: n }),
 }));
 
-const MAX_TRANSFERS = 3;
-let activeTransfers = 0;
-const transferWaiters: Array<() => void> = [];
-const activeDownloadResumables = new Map<string, FileSystem.DownloadResumable>();
-const cancelledIds = new Set<string>();
+const activeBackgroundTasks = new Map<string, BackgroundDownloadTask>();
+const activeBackgroundTaskIds = new Set<string>();
+let backgroundDownloaderPromise: Promise<BackgroundDownloaderModule> | null = null;
+let downloadInitializationPromise: Promise<void> | null = null;
+let downloaderConfigured = false;
 
-async function acquireTransferSlot(): Promise<void> {
-  if (activeTransfers < MAX_TRANSFERS) {
-    activeTransfers++;
-    useDownloadsStore.getState().setActiveTransfers(activeTransfers);
-    return;
+async function getBackgroundDownloader(): Promise<BackgroundDownloaderModule> {
+  if (IS_WEB) throw new Error("Background downloads are only available in the mobile app.");
+  if (!backgroundDownloaderPromise) {
+    backgroundDownloaderPromise = import("@kesha-antonov/react-native-background-downloader").catch((error) => {
+      backgroundDownloaderPromise = null;
+      throw error;
+    });
   }
-  await new Promise<void>((resolve) => transferWaiters.push(resolve));
-  activeTransfers++;
-  useDownloadsStore.getState().setActiveTransfers(activeTransfers);
+  const downloader = await backgroundDownloaderPromise;
+  if (!downloaderConfigured) {
+    downloader.setConfig({
+      maxParallelDownloads: 3,
+      allowsCellularAccess: true,
+    });
+    downloaderConfigured = true;
+  }
+  return downloader;
 }
 
-function releaseTransferSlot(): void {
-  activeTransfers = Math.max(0, activeTransfers - 1);
-  useDownloadsStore.getState().setActiveTransfers(activeTransfers);
-  const next = transferWaiters.shift();
-  if (next) next();
+function normalizeFileUri(uri: string): string {
+  return uri.startsWith("file://") ? uri : `file://${uri}`;
+}
+
+function getProgressPercent(bytesDownloaded: number, bytesTotal: number, fallback: number): number {
+  if (bytesTotal <= 0) return fallback;
+  return Math.min(99, Math.max(0, Math.round((bytesDownloaded / bytesTotal) * 100)));
 }
 
 let prepareChain: Promise<unknown> = Promise.resolve();
@@ -134,7 +142,9 @@ async function deleteMeta(id: string) {
   try { await FileSystem.deleteAsync(metaPath(id), { idempotent: true }); } catch {}
 }
 
-export async function loadAllDownloads(): Promise<DownloadItem[]> {
+async function readAllDownloads(
+  runningTaskIds: ReadonlySet<string> = activeBackgroundTaskIds,
+): Promise<DownloadItem[]> {
   if (IS_WEB) return [];
   await ensureDirs();
   try {
@@ -146,6 +156,11 @@ export async function loadAllDownloads(): Promise<DownloadItem[]> {
       const item = await loadMeta(id);
       if (!item) continue;
       if (item.status === "queued") { items.push(item); continue; }
+      if (item.status === "failed") { items.push(item); continue; }
+      if (item.status === "downloading" && runningTaskIds.has(item.id)) {
+        items.push(item);
+        continue;
+      }
       const videoInfo = await FileSystem.getInfoAsync(item.localUri);
       if (!videoInfo.exists) {
         if (item.status === "downloading") {
@@ -158,6 +173,158 @@ export async function loadAllDownloads(): Promise<DownloadItem[]> {
     }
     return items.sort((a, b) => b.downloadedAt - a.downloadedAt);
   } catch { return []; }
+}
+
+function isDownloadItem(value: unknown): value is DownloadItem {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<DownloadItem>;
+  return typeof item.id === "string" &&
+    typeof item.hash === "string" &&
+    typeof item.torrentId === "number" &&
+    typeof item.tmdbId === "number" &&
+    (item.mediaType === "movie" || item.mediaType === "tv") &&
+    typeof item.title === "string" &&
+    typeof item.localUri === "string";
+}
+
+async function finalizeBackgroundDownload(
+  task: BackgroundDownloadTask,
+  item: DownloadItem,
+  location: string,
+  downloader: BackgroundDownloaderModule,
+): Promise<void> {
+  const current = useDownloadsStore.getState().items.find((entry) => entry.id === item.id) || item;
+  const completed: DownloadItem = {
+    ...current,
+    localUri: normalizeFileUri(location || current.localUri),
+    status: "completed",
+    progress: 100,
+    downloadedAt: Date.now(),
+    error: undefined,
+  };
+  useDownloadsStore.getState().upsert(completed);
+  activeBackgroundTasks.delete(item.id);
+  activeBackgroundTaskIds.delete(item.id);
+  try {
+    await saveMeta(completed);
+  } finally {
+    await downloader.completeHandler(task.id);
+  }
+}
+
+async function failBackgroundDownload(
+  task: BackgroundDownloadTask,
+  item: DownloadItem,
+  error: string,
+  downloader: BackgroundDownloaderModule,
+): Promise<void> {
+  if (!useDownloadsStore.getState().items.some((entry) => entry.id === item.id)) {
+    activeBackgroundTasks.delete(item.id);
+    activeBackgroundTaskIds.delete(item.id);
+    await downloader.completeHandler(task.id);
+    return;
+  }
+  const current = useDownloadsStore.getState().items.find((entry) => entry.id === item.id) || item;
+  const failed: DownloadItem = { ...current, status: "failed", error };
+  useDownloadsStore.getState().upsert(failed);
+  activeBackgroundTasks.delete(item.id);
+  activeBackgroundTaskIds.delete(item.id);
+  try {
+    await saveMeta(failed);
+  } finally {
+    await downloader.completeHandler(task.id);
+  }
+}
+
+function attachBackgroundTask(
+  task: BackgroundDownloadTask,
+  item: DownloadItem,
+  downloader: BackgroundDownloaderModule,
+): void {
+  activeBackgroundTasks.set(item.id, task);
+  activeBackgroundTaskIds.add(item.id);
+  useDownloadsStore.getState().upsert({
+    ...item,
+    status: "downloading",
+    progress: getProgressPercent(task.bytesDownloaded, task.bytesTotal, item.progress),
+  });
+
+  task
+    .progress(({ bytesDownloaded, bytesTotal }) => {
+      useDownloadsStore.getState().updateProgress(
+        item.id,
+        getProgressPercent(bytesDownloaded, bytesTotal, item.progress),
+        "downloading",
+      );
+    })
+    .done(({ location }) => {
+      void finalizeBackgroundDownload(task, item, location, downloader).catch((error) => {
+        console.error("Could not save completed background download:", error);
+      });
+    })
+    .error(({ error }) => {
+      void failBackgroundDownload(task, item, error || "Background download failed", downloader).catch((failure) => {
+        console.error("Could not save failed background download:", failure);
+      });
+    });
+}
+
+export async function initializeBackgroundDownloads(): Promise<void> {
+  if (IS_WEB) return;
+  if (downloadInitializationPromise) return downloadInitializationPromise;
+
+  const initialization = (async () => {
+    const downloader = await getBackgroundDownloader();
+    const tasks = await downloader.getExistingDownloadTasks();
+    activeBackgroundTaskIds.clear();
+    tasks.forEach((task) => activeBackgroundTaskIds.add(task.id));
+
+    const items = await readAllDownloads(activeBackgroundTaskIds);
+    const byId = new Map(items.map((item) => [item.id, item]));
+    for (const task of tasks) {
+      const metadataItem = task.metadata.downloadItem;
+      if (!byId.has(task.id) && isDownloadItem(metadataItem)) {
+        byId.set(task.id, metadataItem);
+      }
+    }
+    useDownloadsStore.getState().setItems(
+      Array.from(byId.values()).sort((a, b) => b.downloadedAt - a.downloadedAt),
+    );
+
+    for (const task of tasks) {
+      const item = byId.get(task.id);
+      if (!item) {
+        await downloader.completeHandler(task.id);
+        continue;
+      }
+      if (task.state === "DONE") {
+        await finalizeBackgroundDownload(task, item, task.destination || item.localUri, downloader);
+      } else {
+        attachBackgroundTask(task, item, downloader);
+      }
+    }
+  })();
+
+  downloadInitializationPromise = initialization;
+  try {
+    await initialization;
+  } catch (error) {
+    downloadInitializationPromise = null;
+    throw error;
+  }
+}
+
+export async function loadAllDownloads(): Promise<DownloadItem[]> {
+  if (IS_WEB) return [];
+  await initializeBackgroundDownloads();
+  const persisted = await readAllDownloads(activeBackgroundTaskIds);
+  const currentItems = new Map(useDownloadsStore.getState().items.map((item) => [item.id, item]));
+  return persisted.map((item) => {
+    const current = currentItems.get(item.id);
+    return item.status === "downloading" && current?.status === "downloading"
+      ? { ...item, progress: current.progress }
+      : item;
+  });
 }
 
 export async function pollDownloadStatus(torrentId: number): Promise<{
@@ -297,6 +464,7 @@ async function finishDownload(opts: {
   const store = useDownloadsStore.getState();
   const id = `${hash}:${file.id}`;
   await ensureDirs();
+  await initializeBackgroundDownloads();
 
   const candidateExt = file.name?.split(".").pop()?.toLowerCase() || "";
   const ext = /^[a-z0-9]{1,8}$/.test(candidateExt) ? candidateExt : "mkv";
@@ -312,7 +480,6 @@ async function finishDownload(opts: {
   store.upsert(downloadItem);
   await saveMeta(downloadItem);
 
-  await acquireTransferSlot();
   try {
     await FileSystem.deleteAsync(localUri, { idempotent: true });
     const fileUrl = new URL(`${API_URL}/api/download/file`);
@@ -324,46 +491,37 @@ async function finishDownload(opts: {
       throw new Error(fileData.error || `Could not get download URL (${fileRes.status})`);
     }
 
-    const downloadResumable = FileSystem.createDownloadResumable(
-      fileData.downloadUrl, localUri, {},
-      (progress) => {
-        const total = progress.totalBytesExpectedToWrite || 1;
-        const pct = Math.min(99, Math.round((progress.totalBytesWritten / total) * 100));
-        store.updateProgress(id, pct, "downloading");
-      },
-    );
-    activeDownloadResumables.set(id, downloadResumable);
-
-    const result = await downloadResumable.downloadAsync();
-    activeDownloadResumables.delete(id);
-
-    if (cancelledIds.has(id)) { cancelledIds.delete(id); return; }
-    if (!result || !result.uri) throw new Error("Download did not complete");
-    if (result.status < 200 || result.status >= 300) throw new Error(`File download failed (${result.status})`);
-
-    const done = { ...downloadItem, status: "completed" as const, progress: 100,
-                   localUri: result.uri, downloadedAt: Date.now() };
-    store.upsert(done);
-    await saveMeta(done);
-  } catch (err: any) {
-    activeDownloadResumables.delete(id);
-    if (cancelledIds.has(id)) { cancelledIds.delete(id); return; }
-    const failed = { ...downloadItem, status: "failed" as const, error: err?.message || "Download failed" };
+    const downloader = await getBackgroundDownloader();
+    const task = downloader.createDownloadTask({
+      id,
+      url: fileData.downloadUrl,
+      destination: localUri,
+      metadata: { downloadItem },
+      notificationTitle: title,
+      isAllowedOverMetered: true,
+    });
+    attachBackgroundTask(task, downloadItem, downloader);
+    task.start();
+  } catch (err: unknown) {
+    activeBackgroundTasks.delete(id);
+    activeBackgroundTaskIds.delete(id);
+    const message = err instanceof Error ? err.message : "Download failed";
+    const failed: DownloadItem = { ...downloadItem, status: "failed", error: message };
     store.upsert(failed);
     await saveMeta(failed);
     throw err;
-  } finally { releaseTransferSlot(); }
+  }
 }
 
 export async function cancelDownload(id: string): Promise<void> {
   const store = useDownloadsStore.getState();
   const item = store.items.find((x) => x.id === id);
-  cancelledIds.add(id);
-  const resumable = activeDownloadResumables.get(id);
-  if (resumable) {
-    try { await resumable.pauseAsync(); } catch {}
-    activeDownloadResumables.delete(id);
+  const task = activeBackgroundTasks.get(id);
+  if (task) {
+    await task.stop();
   }
+  activeBackgroundTasks.delete(id);
+  activeBackgroundTaskIds.delete(id);
   if (item?.localUri) {
     try { await FileSystem.deleteAsync(item.localUri, { idempotent: true }); } catch {}
   }
@@ -372,13 +530,7 @@ export async function cancelDownload(id: string): Promise<void> {
 }
 
 export async function deleteDownload(id: string): Promise<void> {
-  const store = useDownloadsStore.getState();
-  const item = store.items.find((x) => x.id === id);
-  if (item?.localUri) {
-    try { await FileSystem.deleteAsync(item.localUri, { idempotent: true }); } catch {}
-  }
-  await deleteMeta(id);
-  store.remove(id);
+  await cancelDownload(id);
 }
 
 export async function exportDownload(id: string): Promise<void> {

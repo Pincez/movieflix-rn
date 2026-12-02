@@ -31,6 +31,7 @@
       "expo-video",
       "expo-secure-store",
       "expo-status-bar",
+      "@kesha-antonov/react-native-background-downloader",
       [
         "expo-splash-screen",
         {

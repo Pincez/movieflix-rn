@@ -186,6 +186,65 @@ export interface ListItem {
   added_at?: string;
 }
 
+export type RequestType = 'request' | 'suggestion' | 'bug' | 'other';
+export type RequestStatus = 'open' | 'answered' | 'closed';
+
+export interface UserRequest {
+  id: number;
+  user_id: string;
+  user_email?: string | null;
+  user_name?: string | null;
+  type: RequestType;
+  subject: string;
+  message: string;
+  status: RequestStatus;
+  tmdb_id?: number | null;
+  content_title?: string | null;
+  message_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface RequestMessage {
+  id: number;
+  request_id?: number;
+  sender_type: 'user' | 'admin';
+  sender_name?: string;
+  message: string;
+  created_at?: string;
+}
+
+export interface Announcement {
+  id: number;
+  title: string;
+  body: string;
+  status: 'draft' | 'published';
+  created_at?: string;
+  updated_at?: string;
+  published_at?: string | null;
+  reactions: Record<string, number>;
+  my_reaction?: string | null;
+}
+
+export interface AnnouncementMutation {
+  id: number;
+  title: string;
+  body: string;
+  status: 'draft' | 'published';
+  created_by?: string;
+}
+
+export interface ContentComment {
+  id: number;
+  user_name: string;
+  body: string;
+  parent_id: number | null;
+  created_at?: string;
+  reactions: Record<string, number>;
+  my_reaction?: string | null;
+  replies: ContentComment[];
+}
+
 export async function hydrateListItems(items: ListItem[]): Promise<MediaItem[]> {
   const results = await Promise.all(
     items.map(async (it) => {
@@ -435,5 +494,130 @@ export const api = {
       method: 'DELETE',
       headers,
       body: JSON.stringify({ contentId, contentType }),
+    }),
+
+  // ---------------- Requests and suggestions ----------------
+  userRequests: (headers: Record<string, string>) =>
+    request<{ success: boolean; requests: UserRequest[] }>('/api/requests', { headers }),
+
+  createUserRequest: (
+    input: Pick<UserRequest, 'type' | 'subject' | 'message'> & Partial<Pick<UserRequest, 'content_title' | 'tmdb_id'>>,
+    headers: Record<string, string>,
+  ) =>
+    request<{ success: boolean; request: UserRequest }>('/api/requests', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(input),
+    }),
+
+  requestDetail: (id: number, headers: Record<string, string>) =>
+    request<{ success: boolean; request: UserRequest; messages: RequestMessage[] }>(
+      `/api/requests/${id}`,
+      { headers },
+    ),
+
+  sendRequestMessage: (id: number, message: string, headers: Record<string, string>) =>
+    request<{ success: boolean; message: RequestMessage }>(`/api/requests/${id}/messages`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ message }),
+    }),
+
+  adminRequests: (headers: Record<string, string>) =>
+    request<{ success: boolean; requests: UserRequest[] }>('/api/admin/requests', { headers }),
+
+  adminReplyToRequest: (id: number, message: string, headers: Record<string, string>) =>
+    request<{ success: boolean; message: RequestMessage }>(`/api/admin/requests/${id}/reply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ message }),
+    }),
+
+  updateRequestStatus: (id: number, status: RequestStatus, headers: Record<string, string>) =>
+    request<{ success: boolean }>(`/api/admin/requests/${id}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status }),
+    }),
+
+  // ---------------- Announcements ----------------
+  announcements: (page = 1, headers: Record<string, string> = {}) =>
+    request<{
+      success: boolean;
+      announcements: Announcement[];
+      pagination: { page: number; pages: number; total: number; limit: number };
+      reaction_emojis: string[];
+    }>(`/api/announcements?page=${page}`, { headers }),
+
+  adminAnnouncements: (page: number, headers: Record<string, string>) =>
+    request<{
+      success: boolean;
+      announcements: Announcement[];
+      pagination: { page: number; pages: number; total: number; limit: number };
+      reaction_emojis: string[];
+    }>(`/api/admin/announcements?page=${page}`, { headers }),
+
+  createAnnouncement: (
+    input: Pick<Announcement, 'title' | 'body' | 'status'>,
+    headers: Record<string, string>,
+  ) =>
+    request<{ success: boolean; announcement: AnnouncementMutation }>('/api/admin/announcements', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(input),
+    }),
+
+  updateAnnouncement: (
+    id: number,
+    input: Partial<Pick<Announcement, 'title' | 'body' | 'status'>>,
+    headers: Record<string, string>,
+  ) =>
+    request<{ success: boolean; announcement: AnnouncementMutation }>(`/api/admin/announcements/${id}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(input),
+    }),
+
+  deleteAnnouncement: (id: number, headers: Record<string, string>) =>
+    request<{ success: boolean }>(`/api/admin/announcements/${id}`, {
+      method: 'DELETE',
+      headers,
+    }),
+
+  setAnnouncementReaction: (id: number, emoji: string, headers: Record<string, string>) =>
+    request<{ success: boolean; my_reaction: string | null }>(`/api/announcements/${id}/reactions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ emoji }),
+    }),
+
+  // ---------------- Content comments ----------------
+  contentComments: (type: MediaType, id: number | string, headers: Record<string, string>, page = 1) =>
+    request<{
+      success: boolean;
+      comments: ContentComment[];
+      pagination: { page: number; pages: number; total: number; limit: number };
+      comment_count: number;
+      reaction_emojis: string[];
+    }>(`/api/content/${type}/${id}/comments?page=${page}`, { headers }),
+
+  addContentComment: (
+    type: MediaType,
+    id: number | string,
+    body: string,
+    parentId: number | null,
+    headers: Record<string, string>,
+  ) =>
+    request<{ success: boolean; comment: ContentComment }>(`/api/content/${type}/${id}/comments`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ body, parent_id: parentId }),
+    }),
+
+  setContentCommentReaction: (id: number, emoji: string, headers: Record<string, string>) =>
+    request<{ success: boolean; my_reaction: string | null }>(`/api/comments/${id}/reactions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ emoji }),
     }),
 };

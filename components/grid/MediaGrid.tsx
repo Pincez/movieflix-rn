@@ -7,7 +7,7 @@ import { pickList, MediaItem } from "../../src/services/api";
 const H_PADDING = 12;
 const GAP = 10;
 const COLUMNS = 3;
-const MAX_PAGES = 40; // safety cap
+const MAX_PAGES = 500;
 
 type FetchPage = (page: number, tmdbStart?: number | null) => Promise<any>;
 
@@ -79,7 +79,7 @@ function MediaGridInner({ fetchPage, queryKey, emptyText = "Nothing found", colu
         const apiTotal = data?.total_pages ?? data?.totalPages ?? null;
         let stillMore: boolean;
         if (typeof apiTotal === "number" && apiTotal > 1) {
-          stillMore = p < apiTotal;
+          stillMore = p < Math.min(apiTotal, MAX_PAGES);
         } else {
           // Fallback: keep going while pages are full and yield fresh items
           stillMore = list.length >= 15 && newOnes.length > 0 && p < MAX_PAGES;

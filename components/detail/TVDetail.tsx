@@ -11,6 +11,7 @@ import { api, MovieHash } from "../../src/services/api";
 import { useAuth } from "../../src/context/AuthContext";
 import TrailerPlayer from "../TrailerPlayer";
 import DownloadButton from "../download/DownloadButton";
+import CommentsSection from "../CommentsSection";
 import { findDownloadForTitle } from "../../src/services/downloads";
 
 const PLACEHOLDER = "https://via.placeholder.com/500x750?text=No+Poster";
@@ -394,6 +395,8 @@ export default function TVDetail() {
             {item.overview || "No overview available."}
           </Text>
         </View>
+
+        {id ? <CommentsSection type="tv" contentId={id} /> : null}
 
         <View
           onLayout={(event) => { sourcesTop.current = event.nativeEvent.layout.y; }}

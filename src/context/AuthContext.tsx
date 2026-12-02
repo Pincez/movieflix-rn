@@ -79,7 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setCurrentUser(u);
   };
 
-  const login = async (email: string, password: string, rememberMe = false) => {
+  const login = async (email: string, password: string, rememberMe = true) => {
     const res = await fetch(`${API_URL}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -99,7 +99,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const data = await res.json();
     if (!res.ok || !data.success) throw new Error(data.error || 'Signup failed');
     // Signup doesn't return a token — log in right after
-    await login(email, password);
+    await login(email, password, true);
   };
 
   const logout = async () => {

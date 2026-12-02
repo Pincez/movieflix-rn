@@ -4,6 +4,7 @@ import { useAuth } from "../../src/context/AuthContext";
 
 export default function ProfileScreen() {
   const { currentUser, logout } = useAuth();
+  const isAdmin = currentUser?.is_admin === 1 || currentUser?.id === "admin";
 
   return (
     <View style={{ flex: 1, backgroundColor: "#F8FAFC", paddingTop: 56, paddingHorizontal: 24 }}>
@@ -26,6 +27,20 @@ export default function ProfileScreen() {
             style={{ backgroundColor: "#fff", borderRadius: 12, paddingHorizontal: 16, paddingVertical: 12, marginBottom: 12, borderWidth: 1, borderColor: "#E2E8F0" }}
           >
             <Text style={{ color: "#0F172A" }}>My Watchlist</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => router.push("/requests")}
+            style={{ backgroundColor: "#fff", borderRadius: 12, paddingHorizontal: 16, paddingVertical: 12, marginBottom: 12, borderWidth: 1, borderColor: "#E2E8F0" }}
+          >
+            <Text style={{ color: "#0F172A" }}>{isAdmin ? "Admin Requests Inbox" : "Requests & Suggestions"}</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => router.push("/announcements")}
+            style={{ backgroundColor: "#fff", borderRadius: 12, paddingHorizontal: 16, paddingVertical: 12, marginBottom: 12, borderWidth: 1, borderColor: "#E2E8F0" }}
+          >
+            <Text style={{ color: "#0F172A" }}>{isAdmin ? "Manage Announcements" : "Announcements"}</Text>
           </Pressable>
 
           <Pressable
